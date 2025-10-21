@@ -735,11 +735,11 @@ environments_router.register(
     ["team_id"],
 )
 
-environments_router.register(
+projects_router.register(
     r"live_debugger_breakpoints",
     live_debugger.LiveDebuggerBreakpointViewSet,
-    "live_debugger_breakpoints",
-    ["team_id"],
+    "project_live_debugger_breakpoints",
+    ["project_id"],
 )
 
 projects_router.register(
