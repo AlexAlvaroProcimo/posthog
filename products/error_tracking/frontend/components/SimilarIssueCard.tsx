@@ -1,4 +1,4 @@
-import { ReactNode } from 'node_modules/@types/react'
+import { ReactNode } from 'react'
 
 import { getRuntimeFromLib } from 'lib/components/Errors/utils'
 
