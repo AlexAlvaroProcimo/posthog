@@ -2,7 +2,7 @@ import json
 import hashlib
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Optional, Protocol, TypeVar
+from typing import Any, Optional, Protocol, TypeVar, cast
 
 from django.conf import settings
 from django.core.files.uploadedfile import UploadedFile
@@ -61,8 +61,8 @@ JS_DATA_TYPE_SOURCE_AND_MAP = 2
 PRESIGNED_MULTIPLE_UPLOAD_TIMEOUT = 60 * 5
 
 # Error tracking embedding configuration defaults
-DEFAULT_EMBEDDING_MODEL_NAME = "text-embedding-3-large"
-DEFAULT_EMBEDDING_VERSION = 1
+DEFAULT_EMBEDDING_MODEL_NAME = "text-embedding-3-large-3072"
+DEFAULT_EMBEDDING_RENDERING = "type_message_and_stack"
 DEFAULT_MIN_DISTANCE_THRESHOLD = 0.10
 
 logger = structlog.get_logger(__name__)
@@ -273,15 +273,18 @@ class ErrorTrackingIssueViewSet(TeamAndOrgViewSetMixin, ForbidDestroyModel, view
         issue.merge(issue_ids=ids)
         return Response({"success": True})
 
-    def _get_issue_embeddings(self, issue_fingerprints: list[str], model_name: str, embedding_version: int):
+    def _get_issue_embeddings(
+        self, issue_fingerprints: list[str], model_name: str, rendering: str
+    ) -> list[list[float]]:
         """Get embeddings along with model info for given fingerprints."""
         query = """
-            SELECT DISTINCT embeddings
-            FROM error_tracking_issue_fingerprint_embeddings
+            SELECT DISTINCT embedding
+            FROM posthog_document_embeddings
             WHERE team_id = %(team_id)s
-            AND fingerprint IN %(fingerprints)s
+            AND document_type = 'fingerprint'
+            AND rendering = %(rendering)s
+            AND document_id IN %(fingerprints)s
             AND model_name = %(model_name)s
-            AND embedding_version = %(embedding_version)s
         """
 
         issue_embeddings = sync_execute(
@@ -290,54 +293,54 @@ class ErrorTrackingIssueViewSet(TeamAndOrgViewSetMixin, ForbidDestroyModel, view
                 "team_id": self.team.pk,
                 "fingerprints": issue_fingerprints,
                 "model_name": model_name,
-                "embedding_version": embedding_version,
+                "rendering": rendering,
             },
         )
 
-        return issue_embeddings
+        return cast(list[list[float]], issue_embeddings)
 
     def _get_similar_embeddings(
         self,
-        embedding_vector,
+        embedding_vector: list[float],
         model_name: str,
-        embedding_version: int,
+        rendering: str,
         issue_fingerprints: list[str],
         min_distance_threshold: float,
-    ):
+    ) -> list[tuple[str, float]]:
         """Get similar embeddings using cosine similarity."""
         query = """
               WITH %(target_embedding)s as target
-            SELECT fingerprint, MIN(cosineDistance(embeddings, target)) as distance
-              FROM error_tracking_issue_fingerprint_embeddings
+            SELECT document_id, MIN(cosineDistance(embedding, target)) as distance
+              FROM posthog_document_embeddings
              WHERE team_id = %(team_id)s
                AND model_name = %(model_name)s
-               AND embedding_version = %(embedding_version)s
-               AND fingerprint NOT IN %(fingerprints)s
-               AND length(embeddings) = length(target)
-             GROUP BY fingerprint
+               AND rendering = %(rendering)s
+               AND document_id NOT IN %(fingerprints)s
+               AND document_type = 'fingerprint'
+               AND length(embedding) = length(target)
+             GROUP BY document_id
             HAVING distance <= %(min_distance_threshold)s
              ORDER BY distance ASC
              LIMIT 10;
         """
-
         similar_embeddings = sync_execute(
             query,
             {
                 "team_id": self.team.pk,
                 "target_embedding": embedding_vector,
                 "model_name": model_name,
-                "embedding_version": embedding_version,
+                "rendering": rendering,
                 "fingerprints": issue_fingerprints,
                 "min_distance_threshold": min_distance_threshold,
             },
         )
-        return similar_embeddings
+        return cast(list[tuple[str, float]], similar_embeddings)
 
-    def _get_embedding_configuration(self) -> tuple[float, str, int]:
+    def _get_embedding_configuration(self) -> tuple[float, str, str]:
         """Get embedding configuration from feature flag or return defaults."""
         min_distance_threshold = DEFAULT_MIN_DISTANCE_THRESHOLD
         model_name = DEFAULT_EMBEDDING_MODEL_NAME
-        embedding_version = DEFAULT_EMBEDDING_VERSION
+        embedding_rendering = DEFAULT_EMBEDDING_RENDERING
 
         # Try to get configuration from feature flag, fall back to defaults if not available
         try:
@@ -352,22 +355,22 @@ class ErrorTrackingIssueViewSet(TeamAndOrgViewSetMixin, ForbidDestroyModel, view
                         "min_distance_threshold", DEFAULT_MIN_DISTANCE_THRESHOLD
                     )
                     model_name = config_payload.get("model_name", DEFAULT_EMBEDDING_MODEL_NAME)
-                    embedding_version = config_payload.get("embedding_version", DEFAULT_EMBEDDING_VERSION)
+                    embedding_rendering = config_payload.get("embedding_rendering", DEFAULT_EMBEDDING_RENDERING)
 
                     # Validate types
                     if not isinstance(min_distance_threshold, (int | float)):
                         min_distance_threshold = DEFAULT_MIN_DISTANCE_THRESHOLD
                     if not isinstance(model_name, str):
                         model_name = DEFAULT_EMBEDDING_MODEL_NAME
-                    if not isinstance(embedding_version, int):
-                        embedding_version = DEFAULT_EMBEDDING_VERSION
+                    if not isinstance(embedding_rendering, str):
+                        embedding_rendering = DEFAULT_EMBEDDING_RENDERING
         except Exception:
             # Fall back to defaults on any error (JSON parsing, network, etc.)
             min_distance_threshold = DEFAULT_MIN_DISTANCE_THRESHOLD
             model_name = DEFAULT_EMBEDDING_MODEL_NAME
-            embedding_version = DEFAULT_EMBEDDING_VERSION
+            embedding_rendering = DEFAULT_EMBEDDING_RENDERING
 
-        return min_distance_threshold, model_name, embedding_version
+        return min_distance_threshold, model_name, embedding_rendering
 
     def _get_issues_library_data(
         self,
@@ -453,31 +456,24 @@ class ErrorTrackingIssueViewSet(TeamAndOrgViewSetMixin, ForbidDestroyModel, view
 
     def _process_embeddings_for_similarity(
         self,
-        issue_embeddings,
+        issue_embedding: list[float],
         issue_fingerprints: list[str],
         min_distance_threshold: float,
         model_name: str,
-        embedding_version: int,
+        rendering: str,
     ) -> list[str]:
         """Process all embeddings to find similar fingerprints and return top 10 most similar."""
         similar_fingerprints = []
 
-        # Search for similarities across all embeddings from the current issue
-        for _, embedding_row in enumerate(issue_embeddings):
-            embedding = embedding_row[0]  # Get the embedding vector
+        # Search for similar embeddings using cosine similarity
+        similar_embeddings = self._get_similar_embeddings(
+            issue_embedding, model_name, rendering, issue_fingerprints, min_distance_threshold
+        )
 
-            # Search for similar embeddings using cosine similarity
-            similar_embeddings = self._get_similar_embeddings(
-                embedding, model_name, embedding_version, issue_fingerprints, min_distance_threshold
-            )
-
-            if not similar_embeddings or len(similar_embeddings) == 0:
-                continue
-
-            # Collect both fingerprint and distance
-            for similar_embedding_row in similar_embeddings:
-                fingerprint, distance = similar_embedding_row[0], similar_embedding_row[1]
-                similar_fingerprints.append((fingerprint, distance))
+        # Collect both fingerprint and distance
+        for similar_embedding_row in similar_embeddings:
+            fingerprint, distance = similar_embedding_row[0], similar_embedding_row[1]
+            similar_fingerprints.append((fingerprint, distance))
 
         if not similar_fingerprints or len(similar_fingerprints) == 0:
             return []
@@ -511,15 +507,15 @@ class ErrorTrackingIssueViewSet(TeamAndOrgViewSetMixin, ForbidDestroyModel, view
             return Response([])
 
         # Get model configuration from feature flag
-        min_distance_threshold, model_name, embedding_version = self._get_embedding_configuration()
+        min_distance_threshold, model_name, embedding_rendering = self._get_embedding_configuration()
 
-        issue_embeddings = self._get_issue_embeddings(issue_fingerprints, model_name, embedding_version)
+        issue_embeddings = self._get_issue_embeddings(issue_fingerprints, model_name, embedding_rendering)
 
         if not issue_embeddings or len(issue_embeddings) == 0:
             return Response([])
 
         similar_fingerprints = self._process_embeddings_for_similarity(
-            issue_embeddings, issue_fingerprints, min_distance_threshold, model_name, embedding_version
+            issue_embeddings[0], issue_fingerprints, min_distance_threshold, model_name, embedding_rendering
         )
 
         if not similar_fingerprints or len(similar_fingerprints) == 0:
