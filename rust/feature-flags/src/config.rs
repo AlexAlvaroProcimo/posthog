@@ -220,6 +220,22 @@ pub struct Config {
     #[envconfig(default = "true")]
     pub test_before_acquire: FlexBool,
 
+    // PostgreSQL statement_timeout for reader database queries (milliseconds)
+    // - Set to 0 to disable (use database default, typically unlimited)
+    // - Readers may run longer analytical queries
+    // - Recommended: 60000-300000ms (1-5 minutes) or 0 for analytics workloads
+    // - This timeout is enforced server-side and properly kills queries
+    #[envconfig(default = "0")]
+    pub reader_statement_timeout_ms: u64,
+
+    // PostgreSQL statement_timeout for writer database queries (milliseconds)
+    // - Set to 0 to disable (use database default, typically unlimited)
+    // - Writers should be fast transactional operations
+    // - Recommended: 30000ms (30s) for transactional queries
+    // - This timeout is enforced server-side and properly kills queries
+    #[envconfig(default = "0")]
+    pub writer_statement_timeout_ms: u64,
+
     // How often to report database pool metrics (seconds)
     // - Decrease for more granular monitoring (e.g., 10-15)
     // - Increase to reduce metric volume (e.g., 60-120)
@@ -352,6 +368,8 @@ impl Config {
             max_lifetime_secs: 1800,
             max_lifetime_jitter_secs: 1800,
             test_before_acquire: FlexBool(true),
+            reader_statement_timeout_ms: 0,
+            writer_statement_timeout_ms: 0,
             db_monitor_interval_secs: 30,
             db_pool_warn_utilization: 0.8,
             billing_limiter_cache_ttl_secs: 5,
