@@ -1189,6 +1189,33 @@ async fn try_should_write_hash_key_override(
             .fetch_all(&mut *persons_conn)
             .await
             .map_err(|e| {
+                // Track timeout errors with detailed context
+                if common_database::is_timeout_error(&e) {
+                    let timeout_type =
+                        common_database::extract_timeout_type(&e).unwrap_or("unknown_timeout");
+
+                    common_metrics::inc(
+                        FLAG_DATABASE_ERROR_COUNTER,
+                        &[
+                            ("error_type".to_string(), "timeout".to_string()),
+                            ("timeout_type".to_string(), timeout_type.to_string()),
+                            ("pool".to_string(), "persons_reader".to_string()),
+                            (
+                                "operation".to_string(),
+                                "should_write_hash_key_override".to_string(),
+                            ),
+                        ],
+                        1,
+                    );
+
+                    warn!(
+                        team_id = %team_id,
+                        pool = "persons_reader",
+                        timeout_type = timeout_type,
+                        error = ?e,
+                        "Query timed out on persons_reader pool"
+                    );
+                }
                 FlagError::DatabaseError(e, Some("Failed to fetch person data".to_string()))
             })?;
         person_query_timer.fin();
@@ -1261,7 +1288,36 @@ async fn try_should_write_hash_key_override(
             .bind(project_id)
             .fetch_all(&mut *non_persons_conn)
             .await
-            .map_err(|e| FlagError::DatabaseError(e, Some("Failed to fetch flags".to_string())))?;
+            .map_err(|e| {
+                // Track timeout errors with detailed context
+                if common_database::is_timeout_error(&e) {
+                    let timeout_type =
+                        common_database::extract_timeout_type(&e).unwrap_or("unknown_timeout");
+
+                    common_metrics::inc(
+                        FLAG_DATABASE_ERROR_COUNTER,
+                        &[
+                            ("error_type".to_string(), "timeout".to_string()),
+                            ("timeout_type".to_string(), timeout_type.to_string()),
+                            ("pool".to_string(), "non_persons_reader".to_string()),
+                            (
+                                "operation".to_string(),
+                                "should_write_hash_key_override".to_string(),
+                            ),
+                        ],
+                        1,
+                    );
+
+                    warn!(
+                        team_id = %team_id,
+                        pool = "non_persons_reader",
+                        timeout_type = timeout_type,
+                        error = ?e,
+                        "Query timed out on non_persons_reader pool"
+                    );
+                }
+                FlagError::DatabaseError(e, Some("Failed to fetch flags".to_string()))
+            })?;
         flags_query_timer.fin();
 
         // Record connection hold time for non_persons_reader pool
